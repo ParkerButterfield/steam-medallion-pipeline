@@ -1,0 +1,113 @@
+import io
+from datetime import timedelta
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+
+import pandas as pd
+
+from test_pipeline import T, row
+import config as cfg
+from utils import Lake
+from silver_utils import clean_reviews, merge_partitions
+from gold_utils import (
+    build_hourly,
+    build_daily,
+    build_playtime,
+    build_complaints,
+    rebuild
+)
+
+
+class GoldTests(TestCase):
+
+    def setUp(self):
+        self.temp = TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+
+        config = patch.object(cfg, 'LOCAL_LAKE_DIR', self.temp.name)
+        config.start()
+        self.addCleanup(config.stop)
+
+        self.lake = Lake()
+
+        rows = [
+            row(1, text='lag and hackers'),
+            row(2, text='not worth it'),
+            row(3, text='great game', positive=True, hours=5),
+            row(4, text='bugs')
+        ]
+
+        rows[3]['raw_review']['language'] = 'spanish'
+        self.frame = clean_reviews(rows)
+
+    def test_satisfaction_aggregations(self):
+        for builder in [build_hourly, build_daily, build_playtime]:
+            result = builder(self.frame)
+
+            self.assertEqual(result.review_count.sum(), 4)
+            self.assertEqual(result.positive_count.sum(), 1)
+            self.assertEqual(result.negative_count.sum(), 3)
+
+            weighted_pct = (
+                100 * result.positive_count.sum()
+                / result.review_count.sum()
+            )
+
+            self.assertAlmostEqual(weighted_pct, 25)
+
+    def test_complaint_classification(self):
+        result = build_complaints(self.frame).set_index('topic')
+
+        self.assertEqual(result.loc['Cheating', 'mention_count'], 1)
+        self.assertEqual(result.loc['Performance', 'mention_count'], 1)
+        self.assertEqual(result.loc['Unclassified', 'mention_count'], 1)
+        self.assertEqual(result.loc['Bugs', 'mention_count'], 0)
+        self.assertEqual(result.loc['Cheating', 'english_negative_count'], 2)
+        self.assertAlmostEqual(result.loc['Cheating', 'mention_pct'], 50)
+
+    def test_rolling_window_and_repeated_execution(self):
+        merge_partitions(self.lake, self.frame)
+
+        old = row(5)
+        old_timestamp = int((T - timedelta(days=3)).timestamp())
+
+        old['raw_review']['timestamp_created'] = old_timestamp
+        old['raw_review']['timestamp_updated'] = old_timestamp
+
+        merge_partitions(self.lake, clean_reviews([old]))
+
+        rebuild(self.lake, T)
+
+        tables = [
+            'hourly_summary',
+            'daily_summary',
+            'playtime_summary',
+            'complaint_summary'
+        ]
+
+        exports = {}
+
+        for name in tables:
+            path = f'{cfg.EXPORT_PREFIX}/{name}.csv'
+            self.assertTrue(self.lake.exists(path))
+            exports[name] = self.lake.read(path)
+
+            files = self.lake.glob(
+                f'{cfg.GOLD_PREFIX}/{name}/review_date=*/*.parquet'
+            )
+
+            self.assertEqual(len(files), 1)
+
+        daily = pd.read_csv(io.BytesIO(exports['daily_summary']))
+        self.assertEqual(daily.review_count.sum(), 4)
+
+        rebuild(self.lake, T)
+
+        for name in tables:
+            path = f'{cfg.EXPORT_PREFIX}/{name}.csv'
+            self.assertEqual(self.lake.read(path), exports[name])
+
+    def test_empty_window_fails(self):
+        with self.assertRaises(RuntimeError):
+            rebuild(self.lake, T)
