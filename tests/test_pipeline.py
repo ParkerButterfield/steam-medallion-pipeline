@@ -131,21 +131,42 @@ class PipelineTests(TestCase):
             row(3, text='fine')
         ]
 
+        rows[2]['raw_review']['author']['playtime_last_two_weeks'] = 180
+        rows[2]['raw_review']['author']['playtime_forever'] = 600
+
         frame = dedupe(clean_reviews(rows))
 
         self.assertEqual(len(frame), 3)
-        self.assertEqual(len(frame.columns), 27)
+        self.assertEqual(len(frame.columns), 40)
         self.assertNotIn('author.steamid', frame.columns)
 
         self.assertEqual(
             frame.duplicated(['app_id', 'review_id']).sum(), 0
         )
 
-        self.assertEqual(
-            frame.loc[
-                frame['review_id'] == '2', 'playtime_at_review_hours'
-            ].iloc[0], 5
-        )
+        first = frame.loc[frame['review_id'] == '1'].iloc[0]
+        second = frame.loc[frame['review_id'] == '2'].iloc[0]
+        third = frame.loc[frame['review_id'] == '3'].iloc[0]
+
+        self.assertEqual(second['playtime_at_review_hours'], 5)
+        self.assertEqual(second['recent_playtime_hours'], 3)
+        self.assertEqual(second['lifetime_hours'], 10)
+        self.assertEqual(second['recent_playtime_group'], '>0–<5h')
+
+        self.assertEqual(first['review_word_count'], 3)
+        self.assertTrue(first['is_english'])
+        self.assertFalse(first['is_edited'])
+
+        self.assertTrue(first['is_cheating_complaint'])
+        self.assertTrue(first['is_performance_complaint'])
+        self.assertFalse(first['is_unclassified_complaint'])
+
+        # Positive reviews should not be classified as complaints.
+        self.assertFalse(second['is_cheating_complaint'])
+        self.assertFalse(second['is_performance_complaint'])
+        self.assertFalse(second['is_unclassified_complaint'])
+
+        self.assertTrue(third['is_unclassified_complaint'])
 
     def test_missing_optional_fields(self):
         r = row(1)
@@ -158,6 +179,16 @@ class PipelineTests(TestCase):
         )
         self.assertTrue(
             pd.isna(frame.playtime_at_review_hours.iloc[0])
+        )
+
+        self.assertEqual(
+            frame.recent_playtime_group.iloc[0], 'Unknown'
+        )
+        self.assertTrue(
+            pd.isna(frame.recent_playtime_hours.iloc[0])
+        )
+        self.assertTrue(
+            pd.isna(frame.lifetime_hours.iloc[0])
         )
 
     def test_newest_review_version_wins(self):
@@ -187,6 +218,7 @@ class PipelineTests(TestCase):
         self.assertEqual(len(frame), 1)
         self.assertEqual(frame['review'].iloc[0], 'Updated review')
         self.assertTrue(frame['voted_up'].iloc[0])
+        self.assertTrue(frame['is_edited'].iloc[0])
 
     def test_silver_failure_does_not_commit(self):
         write_watermark(self.lake, cfg.SILVER_WATERMARK, T)
@@ -251,7 +283,9 @@ class PipelineTests(TestCase):
         frame = self.lake.read_parquet(files[0])
 
         self.assertEqual(len(frame), 1)
+        self.assertEqual(len(frame.columns), 40)
         self.assertEqual(frame['review_id'].iloc[0], '1')
+        self.assertTrue(frame['is_cheating_complaint'].iloc[0])
 
 
 if __name__ == '__main__':
