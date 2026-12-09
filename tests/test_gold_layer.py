@@ -10,11 +10,13 @@ from test_pipeline import T, row
 import config as cfg
 from utils import Lake
 from silver_utils import clean_reviews, merge_partitions
+
 from gold_utils import (
     build_hourly,
     build_daily,
     build_playtime,
     build_complaints,
+    build_review_fact,
     rebuild
 )
 
@@ -25,7 +27,9 @@ class GoldTests(TestCase):
         self.temp = TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
 
-        config = patch.object(cfg, 'LOCAL_LAKE_DIR', self.temp.name)
+        config = patch.object(
+            cfg, 'LOCAL_LAKE_DIR', self.temp.name
+        )
         config.start()
         self.addCleanup(config.stop)
 
@@ -39,6 +43,7 @@ class GoldTests(TestCase):
         ]
 
         rows[3]['raw_review']['language'] = 'spanish'
+
         self.frame = clean_reviews(rows)
 
     def test_satisfaction_aggregations(self):
@@ -63,8 +68,40 @@ class GoldTests(TestCase):
         self.assertEqual(result.loc['Performance', 'mention_count'], 1)
         self.assertEqual(result.loc['Unclassified', 'mention_count'], 1)
         self.assertEqual(result.loc['Bugs', 'mention_count'], 0)
-        self.assertEqual(result.loc['Cheating', 'english_negative_count'], 2)
-        self.assertAlmostEqual(result.loc['Cheating', 'mention_pct'], 50)
+
+        self.assertEqual(
+            result.loc['Cheating', 'english_negative_count'], 2
+        )
+
+        self.assertAlmostEqual(
+            result.loc['Cheating', 'mention_pct'], 50
+        )
+
+    def test_review_fact(self):
+        result = build_review_fact(self.frame)
+
+        self.assertEqual(len(result), 4)
+
+        self.assertEqual(
+            result.duplicated(['app_id', 'review_id']).sum(), 0
+        )
+
+        self.assertEqual(result['voted_up'].sum(), 1)
+        self.assertEqual(result['is_english_negative'].sum(), 2)
+
+        self.assertEqual(
+            result['is_cheating_complaint'].sum(), 1
+        )
+
+        self.assertEqual(
+            result['is_performance_complaint'].sum(), 1
+        )
+
+        self.assertNotIn('review', result.columns)
+        self.assertNotIn('author.steamid', result.columns)
+
+        self.assertIn('review_hour_ts', result.columns)
+        self.assertIn('recent_playtime_group', result.columns)
 
     def test_rolling_window_and_repeated_execution(self):
         merge_partitions(self.lake, self.frame)
@@ -83,13 +120,15 @@ class GoldTests(TestCase):
             'hourly_summary',
             'daily_summary',
             'playtime_summary',
-            'complaint_summary'
+            'complaint_summary',
+            'review_fact'
         ]
 
         exports = {}
 
         for name in tables:
             path = f'{cfg.EXPORT_PREFIX}/{name}.csv'
+
             self.assertTrue(self.lake.exists(path))
             exports[name] = self.lake.read(path)
 
@@ -99,15 +138,41 @@ class GoldTests(TestCase):
 
             self.assertEqual(len(files), 1)
 
-        daily = pd.read_csv(io.BytesIO(exports['daily_summary']))
+        daily = pd.read_csv(
+            io.BytesIO(exports['daily_summary'])
+        )
+
+        fact = pd.read_csv(
+            io.BytesIO(exports['review_fact'])
+        )
+
         self.assertEqual(daily.review_count.sum(), 4)
+        self.assertEqual(len(fact), 4)
 
         rebuild(self.lake, T)
 
         for name in tables:
             path = f'{cfg.EXPORT_PREFIX}/{name}.csv'
-            self.assertEqual(self.lake.read(path), exports[name])
+
+            self.assertEqual(
+                self.lake.read(path), exports[name]
+            )
 
     def test_empty_window_fails(self):
         with self.assertRaises(RuntimeError):
             rebuild(self.lake, T)
+
+    def test_outdated_silver_schema_fails(self):
+        outdated = self.frame.drop(
+            columns=['is_cheating_complaint']
+        )
+
+        merge_partitions(self.lake, outdated)
+
+        with self.assertRaises(RuntimeError):
+            rebuild(self.lake, T)
+
+
+if __name__ == '__main__':
+    from unittest import main
+    main()
