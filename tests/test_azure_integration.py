@@ -47,16 +47,18 @@ class TestAzureStorage(TestCase):
                 self.assertIn(name, found)
 
     def test_write_read_delete_round_trip(self):
-        path = f'meta/_integration_test/{uuid.uuid4().hex}.txt'
+        folder = f'meta/_integration_test_{uuid.uuid4().hex}'
+        path = f'{folder}/check.txt'
         payload = b'azure integration check'
         try:
             self.lake.write(path, payload)
             self.assertTrue(self.lake.exists(path))
             self.assertEqual(self.lake.read(path), payload)
         finally:
-            if self.lake.fs.exists(path):
-                self.lake.fs.rm(path)
-        self.assertFalse(self.lake.fs.exists(path))
+            if self.lake.fs.exists(folder):
+                self.lake.fs.rm(folder, recursive=True)
+        self.lake.fs.invalidate_cache()
+        self.assertFalse(self.lake.fs.exists(folder))
 
 
 if __name__ == '__main__':
