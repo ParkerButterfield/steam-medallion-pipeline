@@ -4,10 +4,12 @@ from utils import Lake, read_watermark, run
 
 
 def main():
-    # Recover the Silver watermark and process all unprocessed Bronze rows.
+    # connect to the data lake and retrieve the Silver watermark
+    # so only unprocessed Bronze records are cleaned and transformed
     lake = Lake()
     process(lake, read_watermark(lake, cfg.SILVER_WATERMARK))
 
-
+#use the shared pipelien runner for consistent logging and error
+#handling when the silver script is executed directly
 if __name__ == '__main__':
     run(main, 'silver')
