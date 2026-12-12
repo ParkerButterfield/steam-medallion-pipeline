@@ -12,11 +12,14 @@ from utils import utc_now, read_watermark, write_watermark, log
 
 
 def source_window(lake, now=None):
-    # Use the previous watermark to recover data from missed runs.
+    # Determine the time window using the last successful watermark
+    # so reviews from missed or failed runs are still collected
     now = now or utc_now()
+    # Allow time for recently created reviews to become available in the API.
     end = (now - timedelta(minutes=cfg.SOURCE_LAG_MINUTES)).replace(microsecond=0)
     previous = read_watermark(lake, cfg.SOURCE_WATERMARK)
 
+    # Ski pingestion if the available time window has not moved forward.
     if previous is not None and end <= previous:
         return None
 
@@ -29,8 +32,12 @@ def source_window(lake, now=None):
 
 
 def make_session():
-    # Automatically retry temporary API errors.
+    # Create a reusable HTTP session that retries temporary API errors
+    # so short disruptions don't immediately fail the pipeline
     session = requests.Session()
+
+    # Increase the delay between retries and repspect the APIs retries
+    # instructions to avoid overwhelming the server.
     retries = Retry(
         total=3,
         backoff_factor=2,
@@ -43,13 +50,19 @@ def make_session():
 
 
 def fetch_reviews(session, app_id, start, end):
-    # Retrieve and validate each page of reviews in the requested window.
+    # Retrieve all pages of reviews for a game within the requested time
+    # window and validate the responses before ingestion.
+
+    #Track previously used cursors and unique review IDS to check
+    #that pagination progresses and the expected data is retrieved
     cursor = '*'
     seen = {cursor}
     expected_total = None
     review_ids = set()
 
+    # Limit the number of pages requested to prevent an endless loop.
     for _ in range(cfg.MAX_PAGES):
+        #define the game, review fileters, time window, and current cursor.
         options = {
             'appid': app_id,
             'filter': 1,
@@ -74,11 +87,14 @@ def fetch_reviews(session, app_id, start, end):
         if not isinstance(body, dict):
             raise ValueError('Unexpected Steam response type')
 
+        # Handle both nested and non-nested API response formats.
         body = body.get('response', body)
 
         if not isinstance(body, dict) or body.get('success') in (0, False):
             raise ValueError('Steam returned an unsuccessful response')
 
+        # save the expected review count from the first page
+        # so it can be compared with the final number retrieved.
         if cursor == '*':
             expected_total = body.get('total_matching')
 
@@ -95,7 +111,8 @@ def fetch_reviews(session, app_id, start, end):
             raise ValueError(f'Unexpected Steam response keys: {list(body)}')
 
         if not reviews:
-            # Validate completeness without assuming Steam's count is exact.
+            # an empty page marks the end of pagination. Compare each review count with 
+            # Steam's reported total to identify missing data
             if expected_total is not None:
                 if int(expected_total) > 0 and not review_ids:
                     raise RuntimeError(
@@ -111,6 +128,8 @@ def fetch_reviews(session, app_id, start, end):
                     )
             return
 
+        # Validate that each review has an ID and falls within
+        # the requested time window before passing it to Bronze.
         for review in reviews:
             if not isinstance(review, dict) or not review.get('recommendationid'):
                 raise ValueError('Review missing ID')
@@ -135,7 +154,7 @@ def fetch_reviews(session, app_id, start, end):
         seen.add(next_cursor)
         cursor = next_cursor
         time.sleep(cfg.REQUEST_PAUSE)
-
+        # pause between requests to reduce the risk of api rate limiting
     raise RuntimeError(
         f'Page safety limit reached for app {app_id}; '
         'reduce initial lookback or split the range'
@@ -144,9 +163,12 @@ def fetch_reviews(session, app_id, start, end):
 
 def ingest(lake, session, start, end):
     # Collect raw reviews from all games before writing to Bronze.
+    # so a failed API request doesn't result in a partial batch
     loaded = utc_now()
     rows = []
 
+    # retrieve reviews for each configured game and attach ingestion
+    # metadata while preserving the original API response.
     for app_id, game in cfg.GAMES.items():
         count = 0
 
@@ -160,7 +182,8 @@ def ingest(lake, session, start, end):
 
         log.info('%s: %s reviews', game, count)
 
-    # Create a unique JSONL file to preserve previous ingestion runs.
+    # Write each ingestion run to a unique JSON file so
+    # Bronze records can be preserved without being overwritten
     if rows:
         filename = f'reviews_{loaded:%H%M%S_%f}_{uuid4().hex[:8]}.jsonl'
         path = (
@@ -180,7 +203,8 @@ def ingest(lake, session, start, end):
     else:
         log.info('No reviews in this window; no empty file needed')
 
-    # Advance the watermark only after successful ingestion and storage.
+    # advance the watermakr only after all API requests and storage
+    # operations succeed so failed windows can be recovered on the next run.
     write_watermark(lake, cfg.SOURCE_WATERMARK, end)
     log.info('Source watermark moved to %s', end.isoformat())
 
