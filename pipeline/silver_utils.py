@@ -5,7 +5,9 @@ import config as cfg
 from utils import dates_between, parse_ts, utc_now, log, write_watermark
 
 
-# Explicit columns keep Parquet schema stable even when optional fields are missing.
+# Define the numeric fields and their standardized column names
+# to maintain a consistent Silver schema across ingestion batches,
+# even when optional API fields are missing.
 NUMERIC = {
     'votes_up': 'votes_up', 'votes_funny': 'votes_funny',
     'weighted_vote_score': 'weighted_vote_score', 'comment_count': 'comment_count',
@@ -14,6 +16,8 @@ NUMERIC = {
     'author.playtime_at_review': 'playtime_at_review_minutes',
     'author.playtime_last_two_weeks': 'recent_playtime_minutes',
 }
+
+# define fields that should be stored as nullable Boolean values so missing values remain distinct from False.
 BOOLEAN = ['voted_up', 'steam_purchase', 'received_for_free', 'written_during_early_access',
            'refunded', 'primarily_steam_deck']
 
@@ -348,21 +352,28 @@ COMPLAINTS = {
 }
 
 def add_review_features(frame):
-    # Derive player experience and review features for dashboard filtering.
+    # create additional review and player experience features so stakeholders can compare feedback across different player groups
+    
+    # Measure review length and identify English and edited reviews
     frame['review_word_count'] = frame['review'].str.split().str.len().astype('Int64')
     frame['is_english'] = frame['language'].eq('english').fillna(False)
     frame['is_edited'] = frame['updated_ts'] > frame['created_ts']
+    
+    # Convert playtime from minute to hours
     frame['recent_playtime_hours'] = (frame['recent_playtime_minutes'] / 60).astype('Float64')
     frame['lifetime_hours'] = (frame['lifetime_minutes'] / 60).astype('Float64')
     hours = frame['recent_playtime_hours']
     groups = pd.cut(hours.astype('float64'), bins=[0, 5, 20, 50, float('inf')],
                     right=False, labels=['>0–<5h', '5–<20h', '20–<50h', '50h+']).astype('string')
+    
+    #Distinguish players with no recent playtime from players wholse playtime info is missing
     frame['recent_playtime_group'] = groups.mask(hours.eq(0).fillna(False), '0h').fillna('Unknown')
     return frame
 
 
 def add_complaint_features(frame):
-    # Match only negative reviews that Steam tags English; preserve multi-label output.
+    # categorize negative English reviews so recurring complaints can be measured and compared across games.
+    # Each review can belong to multiple complain categories
     eligible = (frame['is_english'] & frame['voted_up'].eq(False)).fillna(False)
     # Normalize formatting without changing the stored review text.
     text = (frame['review'].fillna('').astype('string').str.normalize('NFKC').str.lower()
@@ -371,7 +382,7 @@ def add_complaint_features(frame):
             .str.replace(r'\[/?(?:h[1-6]|b|i|u|list|\*|quote|spoiler|code)\]', ' ', regex=True)
             .str.replace(r'\s+', ' ', regex=True))
 
-    # Remove narrowly defined misleading phrases, not the entire review or topic.
+    # Remove specific misleading phrases to reduce false positives while preserving the remaining text for classification
     performance_text = text.str.replace(r"\b(?:crash(?:es|ed|ing)? down|gameplay loop|grinding down to)\b", '', regex=True)
     gameplay_text = text.str.replace(r"\b(?:during gameplay|gameplay (?:can be|is|was) fun|balanced enemy faction)\b", '', regex=True)
     money_text = text.str.replace(
@@ -388,6 +399,8 @@ def add_complaint_features(frame):
     inputs = {'is_performance_complaint': performance_text, 'is_gameplay_complaint': gameplay_text,
               'is_monetization_complaint': money_text, 'is_cheating_complaint': cheat_text,
               'is_bug_complaint': bug_text}
+    
+    #evaluate each complaint pattern independenlty so a single review can contribute to multiple complaint categories
     for column, pattern in COMPLAINTS.items():
         frame[column] = eligible & inputs.get(column, text).str.contains(pattern, regex=True, na=False)
 
@@ -407,12 +420,13 @@ def add_complaint_features(frame):
 
 
 def read_new_rows(lake, previous, cutoff):
-    # Scan only Bronze load-date partitions that might contain new rows.
+    # retrieve newly ingested Bronze records using the watermark so Silver doesn't need to reprocess the entire data lake
     if previous is None:
         files = lake.glob(f'{cfg.BRONZE_PREFIX}/load_date=*/load_hr=*/*.jsonl')
     else:
         files = [p for day in dates_between(previous, cutoff)
                  for p in lake.glob(f'{cfg.BRONZE_PREFIX}/load_date={day}/load_hr=*/*.jsonl')]
+    #read each JSONL file and convert the individual lines into records
     rows = []
     for path in files:
         for line in lake.read(path).decode('utf-8').splitlines():
@@ -425,9 +439,13 @@ def read_new_rows(lake, previous, cutoff):
 
 
 def clean_reviews(rows):
-    # Flatten each raw review and select stable, typed fields without retaining reviewer IDs.
+    # Transform nested Steam reviews into a structured DataFrame
+    # with consistent column names, data types, and derived features.
+    # Exclude reviewer account IDs because they are not needed for analysis.
     raw = pd.json_normalize([row['raw_review'] for row in rows])
     out = pd.DataFrame(index=raw.index)
+    # Retain game and review identifiers to associate records
+    # with their respective games and support deduplication.
     out['app_id'] = pd.Series([row['app_id'] for row in rows], dtype='int64')
     out['game'] = out['app_id'].map(cfg.GAMES).astype('string')
     out['review_id'] = raw['recommendationid'].astype('string')
@@ -439,6 +457,8 @@ def clean_reviews(rows):
     out['updated_ts'] = out['updated_ts'].fillna(out['created_ts'])
     for field in ('language', 'review'):
         out[field] = raw.get(field, pd.Series(index=raw.index, dtype='string')).astype('string')
+    # Standardize numeric data types and replace invalid or negative
+    # values with missing values to maintain data quality.
     for source, target in NUMERIC.items():
         values = pd.to_numeric(raw.get(source, pd.Series(index=raw.index, dtype='float64')), errors='coerce')
         out[target] = values.where(values >= 0).astype('Float64')
@@ -460,7 +480,9 @@ def clean_reviews(rows):
 
 
 def dedupe(frame):
-    # Latest source edit wins; ingestion time breaks ties for newer engagement snapshots.
+    #Keep the most recent version of each game review so duplicate
+    # records do not inflate Gold aggregations. Use ingestion time
+    # to break ties when update timestamps are identical.
     return (frame.sort_values(['updated_ts', 'load_ts'], kind='stable')
             .drop_duplicates(['app_id', 'review_id'], keep='last').reset_index(drop=True))
 
