@@ -361,7 +361,7 @@ The historical backfill was used for local development and validation. It is not
 - [ ] Azure infrastructure and deployment
 - [ ] Airflow orchestration
 - [ ] Failure notification and cloud recovery testing
-- [ ] Power BI dashboard
+- [X] Power BI dashboard
 - [ ] Continuous scheduled pipeline execution
 - [ ] Final documentation and demonstration
 
