@@ -2,11 +2,11 @@
 
 DATA 5330/6330 Final Project | Fall 2026 | Utah State University
 
+[Power BI workbook](dashboard/Dashboard%20-%20Data%20Pipeline.pbix) · [Dashboard screenshots](dashboard/screenshots/) · [Airflow DAGs](https://github.com/SaltyBrown/airflow-dags) · [Local setup](#setup)
+
 ## Project Overview
 
-This project uses a medallion data pipeline to collect, process, and analyze Steam reviews for ten popular video games. The pipeline is designed to run every two hours using Apache Airflow and Microsoft Azure.
-
-The goal is to help video game companies understand player satisfaction, compare competing games, identify common customer complaints, and determine which areas of their games could be improved.
+Every two hours, our pipeline collects Steam reviews for ten games, cleans them in Azure Data Lake Storage Gen2, and produces five tables for Power BI. A game studio can use the dashboard to compare recommendation rates, investigate complaints, and see how feedback varies with playtime.
 
 ## Business Questions
 
@@ -50,26 +50,15 @@ The source watermark advances only after Bronze successfully completes ingestion
 
 ## Architecture
 
-```text
-Steam User Reviews API
-         |
-         v
-       Bronze
-      Raw JSONL
-         |
-         v
-       Silver
-   Cleaned Parquet
-         |
-         v
-        Gold
-   Parquet and CSV
-         |
-         v
-      Power BI
-```
+| Layer | Output | Partition choice | Write behavior |
+|---|---|---|---|
+| Bronze | Raw Steam reviews in JSONL | Load date and hour let Silver locate new batches. | Append one file per nonempty run. |
+| Silver | Clean reviews in Parquet | Review date and hour place late arrivals in the hour they were written. | Merge and deduplicate each affected partition before replacing it. |
+| Gold | Five Parquet tables and five CSV exports | Review date keeps daily rebuilds small. | Rebuild the latest three UTC dates and replace the CSV exports. |
 
-The pipeline supports both local file storage for development and Azure Data Lake Storage Gen2 for deployment.
+The fourth container, `meta`, holds the Bronze and Silver watermarks. Local runs use the same directory layout.
+
+**Missed-run example.** If Bronze saved a 10:00 UTC watermark and the noon run failed, a run at 14:15 requests reviews from 09:30 through 14:00. The 30-minute overlap covers late arrivals, and the 15-minute delay gives Steam time to publish recent reviews. Silver removes duplicates from the overlap.
 
 ### Bronze
 
@@ -181,15 +170,15 @@ Gold does not use a watermark because it rebuilds a fixed three-day window.
 
 ### Orchestration
 
-The planned Apache Airflow orchestration consists of three DAGs:
+Airflow 3 runs in Docker on an Azure VM. The [Airflow repository](https://github.com/SaltyBrown/airflow-dags) contains the DAGs.
 
-1. Bronze runs every two hours.
-2. Silver runs after successful Bronze execution.
-3. Gold runs after successful Silver execution.
+1. Airflow schedules `medallion_bronze` every two hours.
+2. A successful Bronze run triggers `medallion_silver`.
+3. A successful Silver run triggers `medallion_gold`.
 
-Each layer will execute on an ephemeral Azure virtual machine with automatic retries, resource cleanup, and failure notifications.
+Each layer uses a separate temporary Azure VM. Airflow removes it after the layer runs. Tasks retry twice at five-minute intervals. If the third attempt fails, Airflow emails the team. We confirmed delivery by intentionally failing a Bronze run.
 
-Azure deployment and Airflow integration are pending.
+The DAGs pass the Airflow variable `STORAGE_SECRET_KEY` to the temporary VM as `STORAGE_KEY`, the name the Python pipeline expects.
 
 ## Technology Stack
 
@@ -221,7 +210,12 @@ steam-medallion-pipeline/
 │   └── gold_utils.py
 ├── tests/
 │   ├── test_pipeline.py
-│   └── test_gold_layer.py
+│   ├── test_pipeline_integration.py
+│   ├── test_gold_layer.py
+│   └── test_azure_integration.py
+├── dashboard/
+│   ├── Dashboard - Data Pipeline.pbix
+│   └── screenshots/
 ├── .env.example
 ├── .gitignore
 ├── requirements.txt
@@ -240,7 +234,21 @@ cd steam-medallion-pipeline
 python -m venv .venv
 ```
 
-Activate the virtual environment on Windows:
+### Windows PowerShell
+
+Use the virtual environment directly if PowerShell blocks activation. With Python 3.12 and `uv` installed, the following commands work from the repository root. Copy mode avoids OneDrive hardlink errors.
+
+```powershell
+uv pip install --python .\.venv\Scripts\python.exe --link-mode=copy -r requirements.txt
+$env:LOCAL_LAKE_DIR = Join-Path $PWD "local_lake"
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+For subsequent Python commands in this shell, replace `python` with `.\.venv\Scripts\python.exe`. If you already installed dependencies above, continue with [Local Development](#local-development).
+
+### Alternative setup with pip
+
+Activate the virtual environment on Windows.
 
 ```powershell
 .\.venv\Scripts\Activate.ps1
@@ -294,7 +302,7 @@ STORAGE_KEY=
 LOCAL_LAKE_DIR=
 ```
 
-The Azure storage account must contain four containers:
+Enable hierarchical namespace on the storage account and create four containers.
 
 - bronze
 - silver
@@ -307,7 +315,7 @@ Never commit actual storage credentials or environment files to GitHub.
 
 ## Power BI Dashboard
 
-The dashboard reads the Gold CSV exports and answers the three business questions.
+The dashboard reads the Gold CSV exports. To calculate the positive review share across games or dates, divide total positive reviews by total reviews. The sum of individual percentages on the overview page does not represent an overall rate.
 
 | Page | Business question |
 |------|-------------------|
@@ -315,27 +323,17 @@ The dashboard reads the Gold CSV exports and answers the three business question
 | Complaint Themes | What are players complaining about the most? |
 | Satisfaction by Player Experience | How does satisfaction differ between newer and more experienced players? |
 
-### Requirements
+### Open and refresh the dashboard
 
-- Power BI Desktop (free, Windows only)
-- The pipeline run locally through Gold, so that `local_lake/gold/dashboard/` contains the five CSV files
+Open [Dashboard - Data Pipeline.pbix](dashboard/Dashboard%20-%20Data%20Pipeline.pbix) in Power BI Desktop on Windows. The saved report can be viewed without running the pipeline.
 
-### Setup
-
-1. Open `dashboard/steam_dashboard.pbix` in Power BI Desktop.
-2. Go to Home → Transform data → Manage Parameters.
-3. Set `LakePath` to the full path of your `local_lake\gold\dashboard` folder, with no trailing backslash. For example:
-   `C:\Users\YourName\steam-medallion-pipeline\local_lake\gold\dashboard`
-4. Click Close & Apply, then Home → Refresh.
-5. If prompted about privacy levels, choose Ignore privacy levels.
-
-The dashboard only shows the three most recent UTC dates, because Gold CSV exports contain only that window. It must be refreshed manually after each pipeline run until Azure and scheduled refresh are in place.
+To refresh from local files, run the pipeline through Gold. In Power Query, check the source for each table and point it to the corresponding CSV in `local_lake/gold/dashboard/`. If the workbook uses a `LakePath` parameter, update it under **Manage Parameters**. Select **Close & Apply**, then **Refresh**. The CSVs cover the latest three UTC calendar dates. Airflow updates the Gold files independently of the workbook refresh.
 
 ### Screenshots
 
-![Satisfaction Overview](dashboard/screenshots/page1.png)
-![Complaint Themes](dashboard/screenshots/page2.png)
-![Satisfaction by Player Experience](dashboard/screenshots/page3.png)
+![Satisfaction Overview](dashboard/screenshots/Dashboard%20-%20Player%20Satisfaction%20Overview.png)
+![Complaint Themes](dashboard/screenshots/Dashboard%20-%20Player%20Complaints.png)
+![Satisfaction by Player Experience](dashboard/screenshots/Dashboard%20-%20Player%20Experience.png)
 
 ## Testing
 
@@ -345,7 +343,11 @@ Run the automated test suite from the repository root:
 python -m unittest discover -s tests -v
 ```
 
-The current pipeline passes all 17 automated tests, covering:
+The December 14, 2026 local run discovered 27 tests. All 21 pipeline and Gold tests and the dependency check passed. Five Azure storage checks were skipped. Those checks require Azure credentials and local mode turned off. They include a temporary write, read, and delete operation.
+
+The four tests in `test_pipeline_integration.py` use simulated Steam responses and temporary local storage. They verify that Bronze preserves two files written in the same hour, Silver receives reviews from both windows after a missed run, updated reviews merge with existing Silver partitions, and duplicates count only once in Gold.
+
+The suite covers these behaviors and related checks:
 
 - API pagination and empty responses
 - Watermark recovery after missed runs
@@ -376,7 +378,7 @@ A seven-day historical backfill was performed locally to validate the pipeline a
 | Detected complaint mentions | 1,490 |
 | Gold tables | 5 |
 | Gold fact table columns | 39 |
-| Automated tests passed | 17/17 |
+| Tests passed during the original backfill | 17/17 |
 
 The historical backfill was used for local development and validation. It is not included in the GitHub repository and does not change the production pipeline's default 24-hour initial lookback.
 
@@ -390,12 +392,10 @@ The historical backfill was used for local development and validation. It is not
 - [x] Gold aggregations and exports
 - [x] Automated pipeline testing
 - [x] Local historical data validation
-- [ ] Azure infrastructure and deployment
-- [ ] Airflow orchestration
-- [ ] Failure notification and cloud recovery testing
-- [X] Power BI dashboard
-- [ ] Continuous scheduled pipeline execution
-- [ ] Final documentation and demonstration
+- [x] Azure storage and VM deployment
+- [x] Airflow scheduling and three successful end-to-end runs
+- [x] Failure email delivered after the final retry
+- [x] Power BI dashboard
 
 ## Limitations
 
@@ -410,11 +410,21 @@ The historical backfill was used for local development and validation. It is not
 - Unclassified reviews may contain complaints that the classifier does not recognize.
 - Historical development results do not establish classification accuracy on future reviews.
 - Gold CSV exports contain only the latest three UTC calendar dates.
-- Dashboard reads local CSVs, requires Windows, needs manual refresh, and shows only the three-day window.
+- Refresh the Power BI Desktop workbook manually to load updated Gold data.
 - Complaint percentages use negative English reviews as the denominator.
+
+## Contributors
+
+| Team member | Contributions |
+|---|---|
+| Parker | Repository setup, Steam ingestion, Bronze and Silver processing, shared utilities, and integration |
+| Skyler | Azure infrastructure, Airflow DAGs, VM cleanup, and failure notifications |
+| Jared | Gold tables, dashboard exports, and the Power BI report |
+| Lindsey | Pipeline code review and comments, four integration tests, local test verification, and project documentation |
 
 ## References
 
+- Project Airflow DAGs – https://github.com/SaltyBrown/airflow-dags
 - Steam User Reviews API: https://partner.steamgames.com/doc/webapi/IUserReviewsService
 - Course reference pipeline: https://github.com/Shikhar-55/earthquake_medallion_pipeline
 - Course Airflow reference: https://github.com/Shikhar-55/airflow-dags
