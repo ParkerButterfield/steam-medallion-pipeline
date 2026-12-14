@@ -305,6 +305,38 @@ Leave `LOCAL_LAKE_DIR` unset or blank for Azure execution.
 
 Never commit actual storage credentials or environment files to GitHub.
 
+## Power BI Dashboard
+
+The dashboard reads the Gold CSV exports and answers the three business questions.
+
+| Page | Business question |
+|------|-------------------|
+| Satisfaction Overview | Which games have the highest satisfaction, and how does it change over time? |
+| Complaint Themes | What are players complaining about the most? |
+| Satisfaction by Player Experience | How does satisfaction differ between newer and more experienced players? |
+
+### Requirements
+
+- Power BI Desktop (free, Windows only)
+- The pipeline run locally through Gold, so that `local_lake/gold/dashboard/` contains the five CSV files
+
+### Setup
+
+1. Open `dashboard/steam_dashboard.pbix` in Power BI Desktop.
+2. Go to Home → Transform data → Manage Parameters.
+3. Set `LakePath` to the full path of your `local_lake\gold\dashboard` folder, with no trailing backslash. For example:
+   `C:\Users\YourName\steam-medallion-pipeline\local_lake\gold\dashboard`
+4. Click Close & Apply, then Home → Refresh.
+5. If prompted about privacy levels, choose Ignore privacy levels.
+
+The dashboard only shows the three most recent UTC dates, because Gold CSV exports contain only that window. It must be refreshed manually after each pipeline run until Azure and scheduled refresh are in place.
+
+### Screenshots
+
+![Satisfaction Overview](dashboard/screenshots/page1.png)
+![Complaint Themes](dashboard/screenshots/page2.png)
+![Satisfaction by Player Experience](dashboard/screenshots/page3.png)
+
 ## Testing
 
 Run the automated test suite from the repository root:
@@ -378,6 +410,8 @@ The historical backfill was used for local development and validation. It is not
 - Unclassified reviews may contain complaints that the classifier does not recognize.
 - Historical development results do not establish classification accuracy on future reviews.
 - Gold CSV exports contain only the latest three UTC calendar dates.
+- Dashboard reads local CSVs, requires Windows, needs manual refresh, and shows only the three-day window.
+- Complaint percentages use negative English reviews as the denominator.
 
 ## References
 
